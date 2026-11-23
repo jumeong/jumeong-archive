@@ -38,7 +38,7 @@ fixed에서는 prefill 중인 여러 decode 간격이 늘어나므로 최대값�
 ## Perfetto에서 보기
 
 1. https://ui.perfetto.dev 에서 **Open trace file**을 선택한다.
-2. 대표 파일 `../perfetto/injection/injection-3072-seed0.json`을 연다.
+2. 대표 파일 `../perfetto/vllm/prefill-injection-3072-seed0.json`을 연다.
 3. `none`과 `fixed` 프로세스 아래의 `bg0-0`, `bg1-0`, `long-0` 요청 트랙을 펼친다.
 4. 시작 후 약 0.8~4초를 확대한다. `long-0`의 TTFT와 배경 요청의 `stream gap`을 비교한다.
 

@@ -106,4 +106,4 @@ Synthetic repeated-text prompts and forced output lengths; not representative pr
 Three requests per injection run; p99.9 and maximum are descriptive, not stable tail estimates.
 Warmup excluded. Both policies disable prefix caching. BF16 refers to source/export dtype;
 accelerator internal arithmetic is controlled by the compiler.
-Open a perfetto/injection/*.json file in https://ui.perfetto.dev.
+Open a perfetto/vllm/*.json file in https://ui.perfetto.dev.

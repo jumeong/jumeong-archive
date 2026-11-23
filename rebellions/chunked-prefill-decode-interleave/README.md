@@ -20,7 +20,7 @@
 | 폴더 | 용도 |
 |---|---|
 | reports/ | 읽을 결과물: 한국어 요약, 상세 통계 REPORT.md, comparison.csv, PNG/SVG 그래프 |
-| perfetto/injection/ | 핵심 실험: 긴 프롬프트 주입 시 none/fixed 타임라인 비교 |
+| perfetto/vllm/ | 핵심 실험: 긴 프롬프트 주입 시 none/fixed 타임라인 비교 |
 | data/results/ | 요청별 토큰 ID·수신 시각(raw.json), 통계(summary.json), 컴파일 혼입 검사(validation.json), 개별 정책 trace |
 | data/workloads/ | 두 정책에 동일하게 사용한 입력 토큰·도착 시각·출력 길이 |
 | scripts/ | 모델 컴파일, 실험 실행, 통계 집계, 그래프 생성 코드 |
@@ -28,7 +28,7 @@
 
 ## Perfetto 시작 파일
 
-[3072토큰 주입 비교](perfetto/injection/injection-3072-seed0.json)를
+[3072토큰 주입 비교](perfetto/vllm/prefill-injection-3072-seed0.json)를
 https://ui.perfetto.dev 의 Open trace file로 여세요.
 none/fixed의 배경 요청과 새 요청을 비교할 수 있습니다.
 이 trace는 클라이언트의 토큰 수신 간격이며 NPU 커널 실행 기록은 아닙니다.

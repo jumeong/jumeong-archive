@@ -27,7 +27,7 @@ def main():
             for event in trace['traceEvents']:
                 event['pid'] = pid
                 combined.append(event)
-        (ROOT / 'perfetto' / 'injection' / (experiment.name + '.json')).write_text(json.dumps(
+        (ROOT / 'perfetto' / 'vllm' / f'prefill-{experiment.name}.json').write_text(json.dumps(
             {'traceEvents':combined,'displayTimeUnit':'ms'}))
         for group in summaries['none']:
             for metric in ['ttft_ms','itl_ms','request_max_gap_ms']:
@@ -63,7 +63,7 @@ def main():
               'Three requests per injection run; p99.9 and maximum are descriptive, not stable tail estimates.',
               'Warmup excluded. Both policies disable prefix caching. BF16 refers to source/export dtype;',
               'accelerator internal arithmetic is controlled by the compiler.',
-              'Open a perfetto/injection/*.json file in https://ui.perfetto.dev.']
+              'Open a perfetto/vllm/*.json file in https://ui.perfetto.dev.']
     (ROOT / 'reports/REPORT.md').write_text('\n'.join(lines)+'\n')
 
 
