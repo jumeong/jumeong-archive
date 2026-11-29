@@ -1,0 +1,1211 @@
+From a84bd4cf727459db306fd3f4cb4d191dcd29054a Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=EC=A1=B0=ED=98=84=EC=9A=B1?= <rex@42maru.ai>
+Date: Mon, 16 Nov 2026 16:33:51 +0900
+Subject: [PATCH] feat(optimum): interleave prefill chunks with decode steps
+ (opt-in)
+
+On the optimum path a new prompt is prefilled in one engine step (all
+128-token chunks back to back), so every running decode stalls for the
+whole prefill (Qwen3-0.6B-b8: ~435 ms for a 4000-token prompt).
+
+Add an opt-in scheduler mode that runs ONE prefill chunk or ONE decode
+step per engine step, without recompiling (the prefill graph already
+takes a cache_position that starts at a multiple of the chunk size).
+
+- VLLM_RBLN_INTERLEAVE_POLICY = none (default, unchanged) | fixed | slack
+- VLLM_RBLN_INTERLEAVE_K (fixed: chunks per decode step, default 1)
+- VLLM_RBLN_INTERLEAVE_SLACK_MS (slack: target max inter-token gap, 30)
+
+Scheduler: one prefilling request at a time, kept out of the decode
+batch; its progress lives in num_computed_tokens. Slack uses step times
+measured by the scheduler itself (schedule -> update_from_output).
+Runner: a cached request with num_computed_tokens < prompt length is a
+prefill chunk; only [begin, end) of the prompt is sent; intermediate
+chunks are not sampled.
+Decode padding: never pad into position 0 of the prefilling block; if
+every block is owned (e.g. 7 decoding + 1 prefilling) pad at the
+position the next chunk overwrites instead of failing in
+get_dummy_block().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/v1/core/test_interleave.py              | 317 ++++++++++++++++
+ tests/v1/core/utils.py                        |   2 +
+ .../model_executor/models/optimum/base.py     |   3 +
+ .../models/optimum/decoder_only.py            |   7 +-
+ .../models/optimum/model_base.py              |  18 +
+ vllm_rbln/rbln_envs.py                        |  14 +
+ vllm_rbln/v1/core/interleave_policy.py        | 203 +++++++++++
+ vllm_rbln/v1/core/optimum_scheduler.py        | 340 ++++++++++++++++++
+ vllm_rbln/v1/worker/optimum_model_runner.py   |  61 +++-
+ 9 files changed, 963 insertions(+), 2 deletions(-)
+ create mode 100644 tests/v1/core/test_interleave.py
+ create mode 100644 vllm_rbln/v1/core/interleave_policy.py
+
+diff --git a/tests/v1/core/test_interleave.py b/tests/v1/core/test_interleave.py
+new file mode 100644
+index 0000000..6765559
+--- /dev/null
++++ b/tests/v1/core/test_interleave.py
+@@ -0,0 +1,317 @@
++# Copyright 2025 Rebellions Inc. All rights reserved.
++
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at:
++
++#     http://www.apache.org/licenses/LICENSE-2.0
++
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Prefill-chunk / decode interleaving (VLLM_RBLN_INTERLEAVE_POLICY)."""
++
++import pytest
++from vllm.v1.outputs import ModelRunnerOutput
++
++from vllm_rbln.v1.core.interleave_policy import (
++    CHUNK,
++    DECODE,
++    IDLE,
++    InterleavePolicy,
++)
++
++from .utils import create_requests, create_scheduler
++
++CHUNK_SIZE = 16
++
++
++# ---------------------------------------------------------------- policy only
++class FakeClock:
++    def __init__(self):
++        self.t = 0.0
++
++    def __call__(self):
++        return self.t
++
++    def advance_ms(self, ms):
++        self.t += ms / 1000.0
++
++
++def test_policy_validation():
++    assert not InterleavePolicy("none").enabled
++    assert InterleavePolicy("FIXED").enabled
++    with pytest.raises(ValueError):
++        InterleavePolicy("budget")
++    with pytest.raises(ValueError):
++        InterleavePolicy("fixed", k=0)
++    with pytest.raises(ValueError):
++        InterleavePolicy("slack", slack_ms=0)
++
++
++@pytest.mark.parametrize("mode", ["fixed", "slack"])
++def test_policy_trivial_cases(mode):
++    p = InterleavePolicy(mode)
++    assert p.decide(has_prefill_work=False, num_decodable=0) == IDLE
++    assert p.decide(has_prefill_work=False, num_decodable=3) == DECODE
++    # nothing to decode: prefill runs chunk after chunk
++    for _ in range(5):
++        assert p.decide(has_prefill_work=True, num_decodable=0) == CHUNK
++        p.on_scheduled(CHUNK)
++
++
++@pytest.mark.parametrize("k", [1, 2, 4])
++def test_policy_fixed_k(k):
++    p = InterleavePolicy("fixed", k=k)
++    seq = []
++    for _ in range(3 * (k + 1)):
++        a = p.decide(has_prefill_work=True, num_decodable=2)
++        p.on_scheduled(a, num_decode=2 if a == DECODE else 0)
++        seq.append(a)
++    assert seq == ([CHUNK] * k + [DECODE]) * 3
++
++
++def test_policy_slack():
++    clk = FakeClock()
++    p = InterleavePolicy("slack", slack_ms=30.0, clock=clk)
++
++    def step(kind, ms, n=2):
++        p.on_scheduled(kind, num_decode=n if kind == DECODE else 0)
++        clk.advance_ms(ms)
++        p.on_output()
++
++    # Before any measurement: one chunk after a decode, then decode (no estimate).
++    assert p.decide(True, 2) == CHUNK
++    step(CHUNK, 10.0)
++    assert p.decide(True, 2) == DECODE
++    step(DECODE, 10.0)
++    # After a decode: always a chunk (starvation guard), even if it overshoots.
++    assert p.decide(True, 2) == CHUNK
++    step(CHUNK, 10.0)
++    # now - last decode = 10 ms; +chunk 10 +decode 10 = 30 <= 30 -> another chunk
++    assert p.est_chunk() == pytest.approx(0.010)
++    assert p.est_decode(2) == pytest.approx(0.010)
++    assert p.predicted_gap(2) == pytest.approx(0.030)
++    assert p.decide(True, 2) == CHUNK
++    step(CHUNK, 10.0)
++    # 20 + 10 + 10 = 40 > 30 -> decode
++    assert p.decide(True, 2) == DECODE
++    step(DECODE, 10.0)
++    assert p.decide(True, 2) == CHUNK
++
++
++def test_policy_slack_estimates_by_batch():
++    clk = FakeClock()
++    p = InterleavePolicy("slack", clock=clk)
++    for n, ms in [(1, 6.0), (4, 8.0), (8, 11.0)]:
++        p.on_scheduled(DECODE, num_decode=n)
++        clk.advance_ms(ms)
++        p.on_output()
++    assert p.est_decode(4) == pytest.approx(0.008)
++    assert p.est_decode(3) == pytest.approx(0.008)  # next larger seen
++    assert p.est_decode(9) == pytest.approx(0.011)  # largest seen
++
++
++# ---------------------------------------------------------------- scheduler
++def _runner_output(scheduler, sched_out) -> ModelRunnerOutput:
++    """Fake runner: no token for an intermediate prefill chunk."""
++    req_ids = list(sched_out.num_scheduled_tokens.keys())
++    sampled = []
++    for rid in req_ids:
++        r = scheduler.requests[rid]
++        sampled.append([] if r.num_computed_tokens < r.num_prompt_tokens else [7])
++    return ModelRunnerOutput(
++        req_ids=req_ids,
++        req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
++        sampled_token_ids=sampled,
++        logprobs=None,
++        prompt_logprobs_dict={},
++        pooler_output=[],
++    )
++
++
++def _kind(scheduler, out):
++    """('chunk', rid, n) / ('decode', sorted rids) / ('idle',)."""
++    if not out.num_scheduled_tokens:
++        return ("idle",)
++    items = list(out.num_scheduled_tokens.items())
++    if len(items) == 1:
++        rid, n = items[0]
++        r = scheduler.requests[rid]
++        if r.num_computed_tokens - n < r.num_prompt_tokens:
++            return ("chunk", rid, n)
++    assert all(n == 1 for _, n in items)
++    return ("decode", tuple(sorted(rid for rid, _ in items)))
++
++
++def _make(monkeypatch, policy, max_num_seqs=4, prefix=False, k=1):
++    monkeypatch.setenv("VLLM_RBLN_INTERLEAVE_POLICY", policy)
++    monkeypatch.setenv("VLLM_RBLN_INTERLEAVE_K", str(k))
++    max_model_len = 128
++    if prefix:
++        ib = CHUNK_SIZE
++        return create_scheduler(
++            max_num_seqs=max_num_seqs,
++            max_num_batched_tokens=max_model_len,
++            num_blocks=max_model_len // ib * max_num_seqs + 1,
++            block_size=ib,
++            max_model_len=max_model_len,
++            outer_block_size=max_model_len,
++            enable_prefix_caching=True,
++            additional_config={"prefill_chunk_size": CHUNK_SIZE},
++        )
++    # one KV block per sequence, like the optimum compiled models
++    return create_scheduler(
++        max_num_seqs=max_num_seqs,
++        max_num_batched_tokens=max_model_len,
++        num_blocks=max_num_seqs + 1,
++        block_size=max_model_len,
++        max_model_len=max_model_len,
++        additional_config={"prefill_chunk_size": CHUNK_SIZE},
++    )
++
++
++def _run(scheduler, steps, add_at=None):
++    """Run `steps` engine steps. add_at: {step_index: [requests]}."""
++    trace = []
++    for i in range(steps):
++        for r in (add_at or {}).get(i, []):
++            scheduler.add_request(r)
++        out = scheduler.schedule()
++        trace.append((_kind(scheduler, out), out))
++        scheduler.update_from_output(out, _runner_output(scheduler, out))
++    return trace
++
++
++def test_default_policy_is_unchanged(monkeypatch):
++    monkeypatch.delenv("VLLM_RBLN_INTERLEAVE_POLICY", raising=False)
++    sched = create_scheduler(
++        max_num_seqs=4,
++        max_num_batched_tokens=128,
++        num_blocks=5,
++        block_size=128,
++        max_model_len=128,
++    )
++    assert not sched.interleave.enabled
++    reqs = create_requests(num_requests=2, num_tokens=64, max_tokens=8)
++    sched.add_request(reqs[0])
++    out = sched.schedule()
++    # whole prompt in one step, no decode alongside
++    assert out.num_scheduled_tokens == {"0": 64}
++    assert out.prefill_pad_target is None
++
++
++@pytest.mark.parametrize("prefix", [False, True])
++def test_fixed_k1_alternates(monkeypatch, prefix):
++    sched = _make(monkeypatch, "fixed", prefix=prefix)
++    a, b = create_requests(num_requests=2, num_tokens=CHUNK_SIZE * 4, max_tokens=30)
++    a.prompt_token_ids  # noqa: B018
++    trace = _run(sched, 14, add_at={0: [a], 6: [b]})
++    kinds = [t[0] for t in trace]
++    # A: 4 chunks with nothing to decode, then decode only
++    assert kinds[:4] == [("chunk", "0", CHUNK_SIZE)] * 4
++    assert kinds[4:6] == [("decode", ("0",))] * 2
++    # B arrives: chunk / decode(A) alternate, B joins the batch after its last chunk
++    assert kinds[6:14] == [
++        ("chunk", "1", CHUNK_SIZE),
++        ("decode", ("0",)),
++        ("chunk", "1", CHUNK_SIZE),
++        ("decode", ("0",)),
++        ("chunk", "1", CHUNK_SIZE),
++        ("decode", ("0",)),
++        ("chunk", "1", CHUNK_SIZE),
++        ("decode", ("0", "1")),
++    ]
++    # B's first chunk is a new request, later chunks are cached requests
++    assert len(trace[6][1].scheduled_new_reqs) == 1
++    assert trace[8][1].scheduled_cached_reqs.req_ids == ["1"]
++    assert trace[8][1].scheduled_cached_reqs.num_computed_tokens == [CHUNK_SIZE]
++    # decode steps during B's prefill carry B's pad target (block, progress)
++    assert trace[7][1].prefill_pad_target is not None
++    assert trace[7][1].prefill_pad_target[1] == CHUNK_SIZE
++    assert trace[9][1].prefill_pad_target[1] == 2 * CHUNK_SIZE
++    assert trace[13][1].prefill_pad_target is None
++    # B got exactly one token (from its last chunk) before the joint decode
++    assert sched.requests["1"].num_output_tokens == 2
++
++
++def test_fixed_k2(monkeypatch):
++    sched = _make(monkeypatch, "fixed", k=2)
++    a, b = create_requests(num_requests=2, num_tokens=CHUNK_SIZE * 4, max_tokens=30)
++    trace = _run(sched, 12, add_at={0: [a], 5: [b]})
++    kinds = [t[0][0] for t in trace[5:12]]
++    assert kinds == ["chunk", "chunk", "decode", "chunk", "chunk", "decode", "decode"]
++
++
++def test_short_prompt_single_chunk(monkeypatch):
++    sched = _make(monkeypatch, "fixed")
++    (a,) = create_requests(num_requests=1, num_tokens=10, max_tokens=3)
++    trace = _run(sched, 4, add_at={0: [a]})
++    assert trace[0][0] == ("chunk", "0", 10)
++    assert sched.prefilling is None
++    assert [t[0][0] for t in trace[1:3]] == ["decode", "decode"]
++    assert sched.requests.get("0") is None  # finished after 3 tokens
++
++
++def test_one_prefill_at_a_time(monkeypatch):
++    sched = _make(monkeypatch, "fixed")
++    reqs = create_requests(num_requests=3, num_tokens=CHUNK_SIZE * 2, max_tokens=20)
++    trace = _run(sched, 8, add_at={0: reqs})
++    kinds = [t[0] for t in trace]
++    assert kinds[0] == ("chunk", "0", CHUNK_SIZE)
++    assert kinds[1] == ("chunk", "0", CHUNK_SIZE)  # nothing to decode yet
++    assert kinds[2] == ("decode", ("0",))
++    assert kinds[3] == ("chunk", "1", CHUNK_SIZE)
++    assert kinds[4] == ("decode", ("0",))
++    assert kinds[5] == ("chunk", "1", CHUNK_SIZE)
++    assert kinds[6] == ("decode", ("0", "1"))
++    assert kinds[7] == ("chunk", "2", CHUNK_SIZE)
++
++
++def test_all_blocks_owned_prefix_caching(monkeypatch):
++    """3 slots: 2 decoding + 1 prefilling own every outer block. The default
++    path would call get_dummy_block() and fail; the interleaved path pads into
++    the prefilling block at its progress instead."""
++    sched = _make(monkeypatch, "fixed", max_num_seqs=3, prefix=True)
++    reqs = create_requests(num_requests=3, num_tokens=CHUNK_SIZE * 3, max_tokens=40)
++    trace = _run(sched, 16, add_at={0: reqs})
++    decodes_during_prefill = [
++        out
++        for (kind, out) in trace
++        if kind[0] == "decode"
++        and out.prefill_pad_target is not None
++        and len(out.num_scheduled_tokens) == 2
++    ]
++    assert decodes_during_prefill
++    for out in decodes_during_prefill:
++        assert out.dummy_block is None
++        blk, pos = out.prefill_pad_target
++        assert pos % CHUNK_SIZE == 0 and pos > 0
++        assert blk == int(sched.kv_cache_manager.get_block_table("2").flatten()[0])
++
++
++def test_slack_scheduler_uses_measured_steps(monkeypatch):
++    sched = _make(monkeypatch, "slack")
++    clk = FakeClock()
++    sched.interleave.clock = clk
++    a, b = create_requests(num_requests=2, num_tokens=CHUNK_SIZE * 6, max_tokens=60)
++    sched.add_request(a)
++    kinds = []
++
++    def step(ms):
++        out = sched.schedule()
++        kinds.append(_kind(sched, out))
++        clk.advance_ms(ms)
++        sched.update_from_output(out, _runner_output(sched, out))
++
++    for _ in range(8):  # A: 6 chunks, then decodes (2 ms each)
++        step(2.0)
++    sched.add_request(b)
++    for _ in range(10):  # chunk 2 ms, decode 2 ms, X = 30 ms -> several chunks fit
++        step(2.0)
++    b_part = [k for k in kinds[8:] if k[0] == "chunk"]
++    assert len(b_part) == 6
++    # with cheap steps Slack runs consecutive chunks (fixed k=1 never would)
++    assert ("chunk", "1", CHUNK_SIZE) == kinds[8] == kinds[9]
+diff --git a/tests/v1/core/utils.py b/tests/v1/core/utils.py
+index aadb58b..89eae76 100644
+--- a/tests/v1/core/utils.py
++++ b/tests/v1/core/utils.py
+@@ -57,6 +57,7 @@ def create_scheduler(
+     async_scheduling: bool = False,
+     outer_block_size: int = 0,
+     enable_prefix_caching: bool = False,
++    additional_config: dict | None = None,
+ ) -> RBLNOptimumScheduler:
+     """Create RBLNOptimumscheduler under test.
+ 
+@@ -102,6 +103,7 @@ def create_scheduler(
+         structured_outputs_config=structured_outputs_config,
+         additional_config={
+             "attn_block_size": outer_block_size,
++            **(additional_config or {}),
+         },
+     )
+     kv_cache_config = KVCacheConfig(
+diff --git a/vllm_rbln/model_executor/models/optimum/base.py b/vllm_rbln/model_executor/models/optimum/base.py
+index 4432f48..40e54ff 100644
+--- a/vllm_rbln/model_executor/models/optimum/base.py
++++ b/vllm_rbln/model_executor/models/optimum/base.py
+@@ -35,6 +35,9 @@ class ModelInputForRBLN:
+     cached_lengths: list[int] = field(default_factory=list)  # for prefix caching
+     multi_modal_kwargs: BatchedTensorInputs | None = None
+     dummy_block: int | None = None  # for prefix caching
++    # (block, position) of an in-progress chunked prefill; decode padding rows
++    # must not touch that block except at this position.
++    prefill_pad_target: tuple[int, int] | None = None
+ 
+ 
+ version_error = RuntimeError(
+diff --git a/vllm_rbln/model_executor/models/optimum/decoder_only.py b/vllm_rbln/model_executor/models/optimum/decoder_only.py
+index 66eb029..d040708 100644
+--- a/vllm_rbln/model_executor/models/optimum/decoder_only.py
++++ b/vllm_rbln/model_executor/models/optimum/decoder_only.py
+@@ -52,7 +52,12 @@ class RBLNOptimumForCausalLM(
+         is_prompt = model_input.is_prompt
+ 
+         kwargs = self.preprocess_for_decoder(
+-            is_prompt, block_tables, input_ids, cache_position, dummy_block=dummy_block
++            is_prompt,
++            block_tables,
++            input_ids,
++            cache_position,
++            dummy_block=dummy_block,
++            prefill_pad_target=model_input.prefill_pad_target,
+         )
+         padded_batch_size = kwargs.pop("padded_batch_size", self.decoder_batch_size)
+ 
+diff --git a/vllm_rbln/model_executor/models/optimum/model_base.py b/vllm_rbln/model_executor/models/optimum/model_base.py
+index 40adab3..25bb2c0 100644
+--- a/vllm_rbln/model_executor/models/optimum/model_base.py
++++ b/vllm_rbln/model_executor/models/optimum/model_base.py
+@@ -222,6 +222,7 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
+         input_block_ids: torch.Tensor | None = None,
+         padded_batch_size: int | None = None,
+         dummy_block: int | None = None,
++        prefill_pad_target: tuple[int, int] | None = None,
+     ):
+         assert input_ids.shape[1] == 1
+         if input_block_ids is None and padded_batch_size is None:
+@@ -262,13 +263,28 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
+             mask[input_block_ids, :] = False
+ 
+         if torch.any(mask):
++            pad_position = 0
+             if dummy_block is not None:
+                 padding_blocks = torch.tensor([dummy_block], dtype=block_tables.dtype)
+             else:
+                 padding_blocks = self.available_blocks[
+                     ~torch.isin(self.available_blocks, block_tables.flatten())
+                 ]
++                if prefill_pad_target is not None:
++                    # A chunked prefill is in progress in a block that is not
++                    # part of this decode batch: never write its position 0.
++                    pf_block, pf_pos = prefill_pad_target
++                    padding_blocks = padding_blocks[padding_blocks != pf_block]
++                    if padding_blocks.numel() == 0:
++                        # Every block is owned. Write the padding row's KV at
++                        # the position the next prefill chunk overwrites.
++                        padding_blocks = torch.tensor(
++                            [pf_block], dtype=block_tables.dtype
++                        )
++                        pad_position = pf_pos
+             padded_block_tables[mask] = padding_blocks[0]
++            if pad_position:
++                padded_position_ids[mask.all(dim=1)] = pad_position
+         return padded_input_ids, padded_position_ids, padded_block_tables
+ 
+     def preprocess_for_decoder(
+@@ -279,6 +295,7 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
+         cache_position: torch.Tensor | None = None,
+         input_block_ids: list[int] | None = None,
+         dummy_block: int | None = None,
++        prefill_pad_target: tuple[int, int] | None = None,
+     ):
+         padded_batch_size = None
+         # 1. Set the type
+@@ -311,6 +328,7 @@ class RBLNOptimumDecoderMixin(VllmModelForTextGeneration):
+                 input_block_ids=input_block_ids,
+                 padded_batch_size=padded_batch_size,
+                 dummy_block=dummy_block,
++                prefill_pad_target=prefill_pad_target,
+             )
+         kwargs = {
+             "block_tables": block_tables,
+diff --git a/vllm_rbln/rbln_envs.py b/vllm_rbln/rbln_envs.py
+index 28be0fc..16d5aa2 100644
+--- a/vllm_rbln/rbln_envs.py
++++ b/vllm_rbln/rbln_envs.py
+@@ -46,6 +46,9 @@ if TYPE_CHECKING:
+     VLLM_RBLN_DECODE_BATCH_BUCKET_MANUAL_BUCKETS: list[int] = []
+     VLLM_RBLN_USE_CUSTOM_KERNEL: bool = False
+     VLLM_RBLN_AUTO_PORT: bool = True
++    VLLM_RBLN_INTERLEAVE_POLICY: str = "none"
++    VLLM_RBLN_INTERLEAVE_K: int = 1
++    VLLM_RBLN_INTERLEAVE_SLACK_MS: float = 30.0
+ 
+ 
+ def get_dp_impl() -> str:
+@@ -226,6 +229,17 @@ environment_variables = {
+     "VLLM_RBLN_NUMA": (
+         lambda: os.environ.get("VLLM_RBLN_NUMA", "True").lower() in ("true", "1")
+     ),
++    # Interleave prefill chunks with decode steps (optimum path only).
++    # none (default, current behaviour) | fixed | slack
++    "VLLM_RBLN_INTERLEAVE_POLICY": (
++        lambda: os.environ.get("VLLM_RBLN_INTERLEAVE_POLICY", "none").lower()
++    ),
++    # fixed policy: number of prefill chunks between two decode steps
++    "VLLM_RBLN_INTERLEAVE_K": lambda: int(os.environ.get("VLLM_RBLN_INTERLEAVE_K", 1)),
++    # slack policy: target max inter-token gap of running requests (ms)
++    "VLLM_RBLN_INTERLEAVE_SLACK_MS": lambda: float(
++        os.environ.get("VLLM_RBLN_INTERLEAVE_SLACK_MS", 30.0)
++    ),
+     "VLLM_RBLN_SORT_BATCH": (
+         lambda: os.environ.get("VLLM_RBLN_SORT_BATCH", "False").lower() in ("true", "1")
+     ),
+diff --git a/vllm_rbln/v1/core/interleave_policy.py b/vllm_rbln/v1/core/interleave_policy.py
+new file mode 100644
+index 0000000..4c48b52
+--- /dev/null
++++ b/vllm_rbln/v1/core/interleave_policy.py
+@@ -0,0 +1,203 @@
++# Copyright 2025 Rebellions Inc. All rights reserved.
++
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at:
++
++#     http://www.apache.org/licenses/LICENSE-2.0
++
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Step-level decision rule for interleaving prefill chunks with decode steps.
++
++On static-graph NPUs the prefill graph and the decode graph are separate, so a
++step is either ONE prefill chunk of the (single) prefilling request or ONE
++decode step of all running requests. The current optimum path runs every chunk
++of a prompt back-to-back, which stalls ongoing decodes for the whole prefill.
++
++This module only decides *which* of the two to run next. It holds no vLLM
++objects so it can be unit-tested in isolation.
++
++Policies
++  none   : current behaviour (not used by the interleaved scheduler).
++  fixed  : run up to ``k`` chunks, then one decode step, repeat.
++  slack  : after a decode step always run one chunk (no starvation). After a
++           chunk, run another chunk only if the predicted gap of the oldest
++           decoding request stays within ``slack_ms``:
++              (now - last decode output) + est(next chunk) + est(next decode)
++           Step-time estimates are measured online by the scheduler
++           (schedule() -> update_from_output()), so server overhead is included.
++"""
++
++from __future__ import annotations
++
++import time
++from collections.abc import Callable
++
++CHUNK = "chunk"
++DECODE = "decode"
++IDLE = "idle"
++
++POLICIES = ("none", "fixed", "slack")
++
++
++class _Ewma:
++    def __init__(self, alpha: float):
++        self.alpha = alpha
++        self.value: float | None = None
++
++    def update(self, x: float) -> None:
++        self.value = (
++            x
++            if self.value is None
++            else (self.alpha * x + (1.0 - self.alpha) * self.value)
++        )
++
++
++class InterleavePolicy:
++    def __init__(
++        self,
++        mode: str = "none",
++        k: int = 1,
++        slack_ms: float = 30.0,
++        ewma_alpha: float = 0.5,
++        clock: Callable[[], float] = time.perf_counter,
++    ) -> None:
++        mode = mode.lower()
++        if mode not in POLICIES:
++            raise ValueError(f"Unknown interleave policy {mode!r}; choose {POLICIES}")
++        if k < 1:
++            raise ValueError("interleave k must be >= 1")
++        if slack_ms <= 0:
++            raise ValueError("slack_ms must be > 0")
++        self.mode = mode
++        self.k = k
++        self.slack_s = slack_ms / 1000.0
++        self.clock = clock
++        self._alpha = ewma_alpha
++        # decision state
++        self.last_kind: str | None = None
++        self.consecutive_chunks = 0
++        # timing state (seconds, clock())
++        self._t_sched: float | None = None
++        self._sched_kind: str | None = None
++        self._sched_n_decode = 0
++        self.t_last_decode_out: float | None = None
++        self.t_last_out: float | None = None
++        self._chunk_est = _Ewma(ewma_alpha)
++        self._decode_est: dict[int, _Ewma] = {}
++        # counters (for logging / tests)
++        self.num_chunk_steps = 0
++        self.num_decode_steps = 0
++
++    @property
++    def enabled(self) -> bool:
++        return self.mode != "none"
++
++    # ------------------------------------------------------------------ estimates
++    def est_chunk(self) -> float | None:
++        return self._chunk_est.value
++
++    def est_decode(self, n: int) -> float | None:
++        if n in self._decode_est:
++            return self._decode_est[n].value
++        # fall back to the closest larger batch we have seen, then the largest
++        larger = sorted(b for b in self._decode_est if b > n)
++        if larger:
++            return self._decode_est[larger[0]].value
++        if self._decode_est:
++            return max(e.value for e in self._decode_est.values())
++        return None
++
++    def predicted_gap(
++        self, n_after_chunk: int, now: float | None = None
++    ) -> float | None:
++        """Gap (s) the oldest decoding request would see if one more chunk ran now
++        and was followed by a decode step of ``n_after_chunk`` requests. None if
++        there is not enough measurement yet."""
++        now = self.clock() if now is None else now
++        ref = (
++            self.t_last_decode_out
++            if self.t_last_decode_out is not None
++            else self.t_last_out
++        )
++        c = self.est_chunk()
++        d = self.est_decode(n_after_chunk)
++        if ref is None or c is None or d is None:
++            return None
++        return (now - ref) + c + d
++
++    # ------------------------------------------------------------------ decision
++    def decide(
++        self,
++        has_prefill_work: bool,
++        num_decodable: int,
++        chunk_is_last: bool = False,
++        now: float | None = None,
++    ) -> str:
++        """Return CHUNK, DECODE or IDLE.
++
++        has_prefill_work: a prefill is in progress, or a waiting request can start.
++        num_decodable: running requests that have finished prefill.
++        chunk_is_last: the next chunk completes the prompt (its request then joins
++            the decode batch, so the following decode has one more row).
++        """
++        if not has_prefill_work:
++            return DECODE if num_decodable > 0 else IDLE
++        if num_decodable == 0:
++            return CHUNK
++        if self.mode == "fixed":
++            return DECODE if self.consecutive_chunks >= self.k else CHUNK
++        if self.mode == "slack":
++            if self.last_kind != CHUNK:
++                return CHUNK  # after a decode (or at start) always progress prefill
++            gap = self.predicted_gap(num_decodable + (1 if chunk_is_last else 0), now)
++            if gap is not None and gap <= self.slack_s:
++                return CHUNK
++            return DECODE
++        raise RuntimeError(f"decide() called with policy {self.mode!r}")
++
++    # ------------------------------------------------------------------ bookkeeping
++    def on_scheduled(
++        self, kind: str, num_decode: int = 0, now: float | None = None
++    ) -> None:
++        """Record the action chosen for this step (called at the end of schedule())."""
++        if kind == IDLE:
++            self._t_sched = None
++            self._sched_kind = None
++            return
++        self._t_sched = self.clock() if now is None else now
++        self._sched_kind = kind
++        self._sched_n_decode = num_decode
++        self.last_kind = kind
++        if kind == CHUNK:
++            self.consecutive_chunks += 1
++            self.num_chunk_steps += 1
++        else:
++            self.consecutive_chunks = 0
++            self.num_decode_steps += 1
++
++    def on_output(self, now: float | None = None) -> None:
++        """Record the end of the step (called from update_from_output())."""
++        if self._t_sched is None:
++            return
++        now = self.clock() if now is None else now
++        dt = now - self._t_sched
++        if self._sched_kind == CHUNK:
++            self._chunk_est.update(dt)
++        else:
++            n = self._sched_n_decode
++            if n not in self._decode_est:
++                self._decode_est[n] = _Ewma(self._alpha)
++            self._decode_est[n].update(dt)
++            self.t_last_decode_out = now
++        self.t_last_out = now
++        self._t_sched = None
++        self._sched_kind = None
++
++    def reset_prefill(self) -> None:
++        """Forget chunk streak (e.g. the prefilling request was preempted/aborted)."""
++        self.consecutive_chunks = 0
+diff --git a/vllm_rbln/v1/core/optimum_scheduler.py b/vllm_rbln/v1/core/optimum_scheduler.py
+index 8207b94..fe39770 100644
+--- a/vllm_rbln/v1/core/optimum_scheduler.py
++++ b/vllm_rbln/v1/core/optimum_scheduler.py
+@@ -36,7 +36,14 @@ from vllm.v1.request import Request, RequestStatus
+ from vllm.v1.structured_output import StructuredOutputManager
+ from vllm.v1.utils import record_function_or_nullcontext
+ 
++import vllm_rbln.rbln_envs as envs
+ from vllm_rbln.logger import init_logger
++from vllm_rbln.v1.core.interleave_policy import (
++    CHUNK,
++    DECODE,
++    IDLE,
++    InterleavePolicy,
++)
+ from vllm_rbln.v1.core.optimum_kv_cache_manager import RBLNKVCacheManager
+ 
+ logger = init_logger(__name__)
+@@ -62,6 +69,11 @@ class RBLNSchedulerOutput(SchedulerOutput):
+     cached_block_table: list[int] = field(default_factory=list)
+     cached_length: list[int] = field(default_factory=list)
+     dummy_block: int | None = None
++    # (outer block id, position) of the request whose prefill is in progress.
++    # Only set on decode steps of the interleaved scheduler. Decode padding rows
++    # must not write position 0 of that block; if no free block is left they
++    # write this position, which the next prefill chunk overwrites.
++    prefill_pad_target: tuple[int, int] | None = None
+ 
+ 
+ class RBLNOptimumScheduler(Scheduler):
+@@ -193,7 +205,43 @@ class RBLNOptimumScheduler(Scheduler):
+         self.use_pp = False
+         self.use_v2_model_runner = False
+ 
++        # Prefill-chunk / decode interleaving (off by default).
++        self.interleave = InterleavePolicy(
++            mode=envs.VLLM_RBLN_INTERLEAVE_POLICY,
++            k=envs.VLLM_RBLN_INTERLEAVE_K,
++            slack_ms=envs.VLLM_RBLN_INTERLEAVE_SLACK_MS,
++        )
++        # The request whose prompt is being prefilled chunk by chunk.
++        self.prefilling: Request | None = None
++        self.prefill_chunk_size: int | None = None
++        if self.interleave.enabled:
++            self.prefill_chunk_size = self._get_prefill_chunk_size()
++            logger.info(
++                "Prefill/decode interleaving enabled: policy=%s k=%d "
++                "slack_ms=%.1f prefill_chunk_size=%d",
++                self.interleave.mode,
++                self.interleave.k,
++                self.interleave.slack_s * 1000.0,
++                self.prefill_chunk_size,
++            )
++
++    def _get_prefill_chunk_size(self) -> int:
++        additional = self.vllm_config.additional_config or {}
++        if "prefill_chunk_size" in additional:
++            return int(additional["prefill_chunk_size"])
++        from vllm_rbln.utils.optimum.configuration import get_rbln_config
++
++        rbln_config = get_rbln_config(self.vllm_config)
++        if rbln_config is None or "prefill_chunk_size" not in rbln_config:
++            raise ValueError(
++                "VLLM_RBLN_INTERLEAVE_POLICY requires prefill_chunk_size "
++                "in rbln_config.json"
++            )
++        return int(rbln_config["prefill_chunk_size"])
++
+     def schedule(self) -> RBLNSchedulerOutput:
++        if self.interleave.enabled:
++            return self._schedule_interleaved()
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+         # Each request just has the num_computed_tokens and
+@@ -522,6 +570,298 @@ class RBLNOptimumScheduler(Scheduler):
+         # self._update_after_schedule(scheduler_output)
+         return scheduler_output
+ 
++    # ------------------------------------------------------------------
++    # Prefill-chunk / decode interleaving
++    # ------------------------------------------------------------------
++    def _prefill_whole(self, request: Request) -> bool:
++        """Requests that keep the current one-shot prefill."""
++        return (
++            request.status == RequestStatus.PREEMPTED
++            or request.pooling_params is not None
++            or (
++                request.sampling_params is not None
++                and request.sampling_params.prompt_logprobs is not None
++            )
++            or bool(request.mm_features)
++        )
++
++    def _prefill_pad_target(self, request: Request) -> tuple[int, int]:
++        """(outer block id, position) of the next prefill chunk of `request`."""
++        pos = request.num_computed_tokens
++        if self.cache_config.enable_prefix_caching:
++            ob_size = self.vllm_config.additional_config["attn_block_size"]
++            table = self.kv_cache_manager.get_block_table(request.request_id)
++            return int(table.flatten()[pos // ob_size]), pos
++        block_ids = self.kv_cache_manager.get_block_ids(request.request_id)[0]
++        # vLLM block 0 is the null block; the compiled model counts from 0.
++        return int(block_ids[pos // self.block_size]) - 1, pos
++
++    def _schedule_interleaved(self) -> RBLNSchedulerOutput:
++        """One step = one prefill chunk of a single request OR one decode step
++        of every request that finished its prefill. Which one is decided by
++        `self.interleave` (fixed k or slack)."""
++        scheduled_new_reqs: list[Request] = []
++        scheduled_resumed_reqs: list[Request] = []
++        scheduled_running_reqs: list[Request] = []
++        preempted_reqs: list[Request] = []
++        req_to_new_blocks: dict[str, KVCacheBlocks] = {}
++        num_scheduled_tokens: dict[str, int] = {}
++        scheduled_timestamp = time.monotonic()
++        block_table_dict: dict[str, torch.Tensor] = {}
++        cached_block_table: list[int] = []
++        cached_length: list[int] = []
++        dummy_block: int | None = None
++        prefill_pad_target: tuple[int, int] | None = None
++        chunk = self.prefill_chunk_size
++        assert chunk is not None
++
++        # Drop a stale reference (finished / aborted / preempted request).
++        pf = self.prefilling
++        if pf is not None and (
++            pf.status != RequestStatus.RUNNING or pf not in self.running
++        ):
++            pf = self.prefilling = None
++            self.interleave.reset_prefill()
++
++        decodable = [r for r in self.running if r is not pf]
++        can_start = (
++            pf is None
++            and bool(self.waiting)
++            and len(self.running) < self.max_num_running_reqs
++        )
++        chunk_is_last = (
++            pf is not None and pf.num_tokens - pf.num_computed_tokens <= chunk
++        )
++        action = self.interleave.decide(
++            has_prefill_work=pf is not None or can_start,
++            num_decodable=len(decodable),
++            chunk_is_last=chunk_is_last,
++        )
++
++        if action == CHUNK and pf is not None:
++            # Next chunk of the request in progress. Its KV slots were all
++            # allocated (and its prefix blocks hashed) at the first chunk.
++            start = pf.num_computed_tokens
++            n = min(chunk, pf.num_tokens - start)
++            scheduled_running_reqs.append(pf)
++            req_to_new_blocks[pf.request_id] = (
++                self.kv_cache_manager.empty_kv_cache_blocks
++            )
++            num_scheduled_tokens[pf.request_id] = n
++            if self.cache_config.enable_prefix_caching:
++                self.update_block_table_dict(pf, block_table_dict)
++            if start + n >= pf.num_tokens:
++                self.prefilling = None  # joins the decode batch next step
++        elif action == CHUNK:
++            started = self._start_prefill(
++                scheduled_new_reqs,
++                scheduled_resumed_reqs,
++                req_to_new_blocks,
++                num_scheduled_tokens,
++                block_table_dict,
++                scheduled_timestamp,
++            )
++            if started is None:
++                action = DECODE if decodable else IDLE
++            else:
++                cached_block_table, cached_length = started
++
++        if action == DECODE:
++            prefill_req = self.prefilling
++            for request in list(decodable):
++                if request not in self.running:
++                    continue  # preempted below
++                num_new_tokens = min(
++                    1, self.max_model_len - 1 - request.num_computed_tokens
++                )
++                if num_new_tokens <= 0:
++                    continue
++                new_blocks = None
++                while True:
++                    new_blocks = self.kv_cache_manager.allocate_slots(
++                        request, num_new_tokens
++                    )
++                    if new_blocks is not None:
++                        break
++                    # Preempt the lowest-priority request (same rule as the
++                    # default path).
++                    if self.policy == SchedulingPolicy.PRIORITY:
++                        preempted_req = max(
++                            self.running, key=lambda r: (r.priority, r.arrival_time)
++                        )
++                        self.running.remove(preempted_req)
++                        if preempted_req in scheduled_running_reqs:
++                            scheduled_running_reqs.remove(preempted_req)
++                            req_to_new_blocks.pop(preempted_req.request_id)
++                            num_scheduled_tokens.pop(preempted_req.request_id)
++                    else:
++                        preempted_req = self.running.pop()
++                    if preempted_req is prefill_req:
++                        self.prefilling = prefill_req = None
++                        self.interleave.reset_prefill()
++                    self._preempt_request(preempted_req, scheduled_timestamp)
++                    preempted_reqs.append(preempted_req)
++                    if preempted_req == request:
++                        break
++                if new_blocks is None:
++                    break
++                if self.cache_config.enable_prefix_caching:
++                    self.update_block_table_dict(request, block_table_dict)
++                scheduled_running_reqs.append(request)
++                req_to_new_blocks[request.request_id] = new_blocks
++                num_scheduled_tokens[request.request_id] = num_new_tokens
++
++            num_decode_reqs = len(scheduled_running_reqs)
++            if 0 < num_decode_reqs < self.max_num_running_reqs:
++                if prefill_req is not None:
++                    prefill_pad_target = self._prefill_pad_target(prefill_req)
++                if self.cache_config.enable_prefix_caching:
++                    # With a prefill in progress every outer block may be owned
++                    # (e.g. 7 decoding + 1 prefilling); then pad into the
++                    # prefill block instead of failing in get_dummy_block().
++                    pcm = self.kv_cache_manager.prefix_cache_manager
++                    if (
++                        prefill_req is None
++                        or not pcm.is_full_block_available()
++                        or pcm.can_allocate(1, 0)
++                    ):
++                        dummy_block = self.kv_cache_manager.get_dummy_block()
++            if not scheduled_running_reqs:
++                action = IDLE
++
++        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
++        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
++        assert len(self.running) <= self.max_num_running_reqs
++
++        num_common_prefix_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
++        if self.running:
++            num_common_prefix_blocks = (
++                self.kv_cache_manager.get_num_common_prefix_blocks(
++                    self.running[0].request_id
++                )
++            )
++        new_reqs_data = [
++            NewRequestData.from_request(
++                req, req_to_new_blocks[req.request_id].get_block_ids()
++            )
++            for req in scheduled_new_reqs
++        ]
++        cached_reqs_data = self._make_cached_request_data(
++            scheduled_running_reqs,
++            scheduled_resumed_reqs,
++            num_scheduled_tokens,
++            {},
++            req_to_new_blocks,
++        )
++        self.prev_step_scheduled_req_ids.clear()
++        self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
++
++        scheduler_output = RBLNSchedulerOutput(
++            scheduled_new_reqs=new_reqs_data,
++            scheduled_cached_reqs=cached_reqs_data,
++            num_scheduled_tokens=num_scheduled_tokens,
++            total_num_scheduled_tokens=total_num_scheduled_tokens,
++            scheduled_spec_decode_tokens={},
++            scheduled_encoder_inputs=None,
++            num_common_prefix_blocks=num_common_prefix_blocks,
++            preempted_req_ids={req.request_id for req in preempted_reqs},
++            finished_req_ids=self.finished_req_ids,
++            free_encoder_mm_hashes=[],
++            block_table_dict=block_table_dict,
++            cached_block_table=cached_block_table,
++            cached_length=cached_length,
++            dummy_block=dummy_block,
++            prefill_pad_target=prefill_pad_target,
++        )
++        self._update_after_schedule(scheduler_output)
++        self.interleave.on_scheduled(
++            action, num_decode=len(scheduled_running_reqs) if action == DECODE else 0
++        )
++        return scheduler_output
++
++    def _start_prefill(
++        self,
++        scheduled_new_reqs: list[Request],
++        scheduled_resumed_reqs: list[Request],
++        req_to_new_blocks: dict[str, KVCacheBlocks],
++        num_scheduled_tokens: dict[str, int],
++        block_table_dict: dict[str, torch.Tensor],
++        scheduled_timestamp: float,
++    ) -> tuple[list[int], list[int]] | None:
++        """Admit the head of the waiting queue and schedule its first chunk.
++        Mirrors the WAITING loop of `schedule()`; the only difference is the
++        number of scheduled tokens. Returns (cached_block_table, cached_length)
++        or None if nothing could be admitted."""
++        chunk = self.prefill_chunk_size
++        skipped_waiting_requests = create_request_queue(self.policy)
++        result = None
++        while self.waiting and len(self.running) < self.max_num_running_reqs:
++            request = self.waiting.peek_request()
++            if request.status == RequestStatus.WAITING_FOR_FSM:
++                structured_output_req = request.structured_output_request
++                if structured_output_req and structured_output_req.grammar:
++                    request.status = RequestStatus.WAITING
++                else:
++                    self.waiting.pop_request()
++                    skipped_waiting_requests.prepend_request(request)
++                    continue
++            assert request.num_computed_tokens == 0
++            num_tokens = request.num_tokens
++            assert num_tokens > 0
++            # Same allocation as the default path: slots for the whole prompt.
++            new_blocks = self.kv_cache_manager.allocate_slots(request, num_tokens)
++            if new_blocks is None:
++                break
++            new_computed_blocks, num_new_local_computed_tokens = (
++                self.kv_cache_manager.get_computed_blocks(request)
++            )
++            cached_block_table: list[int] = []
++            cached_length: list[int] = []
++            if self.cache_config.enable_prefix_caching:
++                (
++                    cached_block_table,
++                    cached_length,
++                ) = self.kv_cache_manager.get_prefix_cached_blocks(
++                    request,
++                    new_computed_blocks,
++                    num_new_local_computed_tokens,
++                )
++                self.update_block_table_dict(request, block_table_dict)
++            request = self.waiting.pop_request()
++            self.running.append(request)
++            if self.log_stats:
++                request.record_event(EngineCoreEventType.SCHEDULED, scheduled_timestamp)
++            whole = self._prefill_whole(request)
++            if request.status == RequestStatus.WAITING:
++                scheduled_new_reqs.append(request)
++            elif request.status == RequestStatus.PREEMPTED:
++                scheduled_resumed_reqs.append(request)
++            else:
++                raise RuntimeError(f"Invalid request status: {request.status}")
++            req_to_new_blocks[request.request_id] = self.kv_cache_manager.get_blocks(
++                request.request_id
++            )
++            request.status = RequestStatus.RUNNING
++            request.num_computed_tokens = 0
++            if whole:
++                n = num_tokens
++            else:
++                # The first chunk starts right after the prefix-cache hit.
++                n = min(num_tokens, sum(cached_length) + chunk)
++                if n < num_tokens:
++                    self.prefilling = request
++            num_scheduled_tokens[request.request_id] = n
++            result = (cached_block_table, cached_length)
++            break
++        if skipped_waiting_requests:
++            self.waiting.prepend_requests(skipped_waiting_requests)
++        return result
++
++    def update_from_output(self, scheduler_output, model_runner_output):
++        if self.interleave.enabled:
++            self.interleave.on_output()
++        return super().update_from_output(scheduler_output, model_runner_output)
++
+     def update_block_table_dict(
+         self, request: Request, block_table_dict: dict[str, torch.Tensor]
+     ) -> None:
+diff --git a/vllm_rbln/v1/worker/optimum_model_runner.py b/vllm_rbln/v1/worker/optimum_model_runner.py
+index 0d66eca..d6b5071 100644
+--- a/vllm_rbln/v1/worker/optimum_model_runner.py
++++ b/vllm_rbln/v1/worker/optimum_model_runner.py
+@@ -246,6 +246,9 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+         # Ephemeral state transferred
+         # between execute_model() and sample_tokens().
+         self.execute_model_state: ExecuteModelState | None = None
++        # Set when this step runs a prefill chunk that does not finish the
++        # prompt (VLLM_RBLN_INTERLEAVE_POLICY); its logits are not sampled.
++        self.partial_prefill_req_id: str | None = None
+ 
+         # FIXME async_scheduling?
+ 
+@@ -402,6 +405,7 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+         num_decode_reqs = scheduler_output.scheduled_cached_reqs.num_reqs
+         finished_requests_ids = scheduler_output.finished_req_ids
+         is_prefill = False
++        self.partial_prefill_req_id = None
+ 
+         if num_prefill_reqs > 1 or (num_prefill_reqs >= 1 and num_decode_reqs > 0):
+             raise RuntimeError(
+@@ -410,7 +414,12 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+ 
+         if num_prefill_reqs > 0 or (
+             num_decode_reqs == 1
+-            and scheduler_output.scheduled_cached_reqs.resumed_from_preemption[0]
++            and (
++                scheduler_output.scheduled_cached_reqs.resumed_from_preemption[0]
++                or self._is_mid_prefill(
++                    scheduler_output.scheduled_cached_reqs.req_ids[0]
++                )
++            )
+         ):
+             is_prefill = True
+ 
+@@ -452,9 +461,22 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+             cached_lengths=cached_lengths,
+             is_prompt=is_prefill,
+             dummy_block=scheduler_output.dummy_block,
++            prefill_pad_target=(
++                None
++                if is_prefill
++                else getattr(scheduler_output, "prefill_pad_target", None)
++            ),
+         )
+         return model_input, num_scheduled_tokens
+ 
++    def _is_mid_prefill(self, req_id: str) -> bool:
++        """A running request whose prompt is not fully prefilled yet. Only
++        happens with prefill/decode interleaving (chunk-by-chunk prefill)."""
++        req_state = self.requests.get(req_id)
++        if req_state is None or req_state.prompt_token_ids is None:
++            return False
++        return req_state.num_computed_tokens < len(req_state.prompt_token_ids)
++
+     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+         """
+         Generates the KVCacheSpec by parsing the kv cache format from each
+@@ -535,6 +557,15 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+             req_index = self.input_batch.req_id_to_index[req_id]
+             prompt_tokens = np.array(scheduled.prompt_token_ids)
+             block_ids = scheduled.block_ids[0]
++        elif scheduler_output.scheduled_cached_reqs.num_reqs == 1 and (
++            self._is_mid_prefill(scheduler_output.scheduled_cached_reqs.req_ids[0])
++            and not scheduler_output.scheduled_cached_reqs.resumed_from_preemption[0]
++        ):
++            # Next chunk of a chunk-by-chunk prefill (interleaving)
++            req_id = scheduler_output.scheduled_cached_reqs.req_ids[0]
++            req_index = self.input_batch.req_id_to_index[req_id]
++            prompt_tokens = np.array(self.requests[req_id].prompt_token_ids)
++            block_ids = self.requests[req_id].block_ids[0]
+         elif scheduler_output.scheduled_cached_reqs.num_reqs == 1:
+             # Preempted request resumed
+             req_id = scheduler_output.scheduled_cached_reqs.req_ids[0]
+@@ -582,6 +613,19 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+                 block_table.tolist(),
+             )
+ 
++        # Only [begin, end) of the prompt is computed in this step. Without
++        # interleaving this is the whole (uncached part of the) prompt.
++        begin = int(self.requests[req_id].num_computed_tokens)
++        end = begin + int(scheduler_output.num_scheduled_tokens[req_id])
++        first = int(input_positions[0])
++        lo, hi = max(begin, first) - first, end - first
++        if lo != 0 or hi != len(prompt_tokens):
++            prompt_tokens = prompt_tokens[lo:hi]
++            input_positions = input_positions[lo:hi]
++            assert len(prompt_tokens) > 0
++        if end < seq_len:
++            self.partial_prefill_req_id = req_id
++
+         running_request_ids.append(req_id)
+ 
+         if self.supports_mm_inputs:
+@@ -1284,6 +1328,21 @@ class RBLNOptimumModelRunner(LoRAModelRunnerMixin):
+         # Clear ephemeral state.
+         self.execute_model_state = None
+ 
++        if is_prompt and self.partial_prefill_req_id is not None:
++            # Intermediate prefill chunk: nothing to sample (same contract as
++            # vLLM chunked prefill: no output token until the prompt is done).
++            self.partial_prefill_req_id = None
++            self.input_batch.prev_sampled_token_ids = None
++            return ModelRunnerOutput(
++                req_ids=self.input_batch.req_ids.copy(),
++                req_id_to_index=self.input_batch.req_id_to_index.copy(),
++                sampled_token_ids=[[] for _ in self.input_batch.req_ids],
++                logprobs=None,
++                prompt_logprobs_dict={},
++                pooler_output=[],
++                num_nans_in_logits={},
++            )
++
+         # Apply structured output bitmasks if present.
+         if grammar_output is not None:
+             apply_grammar_bitmask(
+-- 
+2.43.0
+

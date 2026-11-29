@@ -17,10 +17,10 @@ RBLN-CA22 한 장에서 Qwen3-1.7B BF16과 Qwen3-4B BF16을 비교했다.
 
 | 모델 | 입력 + 디코드 | 배치 | 단일 64 | 순차 분할 | 비동기 분할 | 비동기 중앙값 변화 | 원본 |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Qwen3-1.7B | 128 + 896 | 33 | 71.04 / 79.19 | 64.89 / 78.20 | 63.92 / 77.87 | -10.0% | [JSON](./qwen3_1_7b_s1024_batch33.json) |
-| Qwen3-1.7B | 128 + 896 | 34 | 71.48 / 80.19 | 66.09 / 79.41 | 63.90 / 78.79 | -10.6% | [JSON](./qwen3_1_7b_s1024_batch34.json) |
-| Qwen3-4B | 128 + 384 | 33 | 128.57 / 136.98 | 109.17 / 120.51 | 108.20 / 121.67 | -15.8% | [JSON](./qwen3_4b_s512_batch33.json) |
-| Qwen3-4B | 128 + 384 | 34 | 128.97 / 137.25 | 110.47 / 124.55 | 108.03 / 121.70 | -16.2% | [JSON](./qwen3_4b_s512_batch34.json) |
+| Qwen3-1.7B | 128 + 896 | 33 | 71.04 / 79.19 | 64.89 / 78.20 | 63.92 / 77.87 | -10.0% | [JSON](../data/results/qwen3_1_7b_s1024_batch33.json) |
+| Qwen3-1.7B | 128 + 896 | 34 | 71.48 / 80.19 | 66.09 / 79.41 | 63.90 / 78.79 | -10.6% | [JSON](../data/results/qwen3_1_7b_s1024_batch34.json) |
+| Qwen3-4B | 128 + 384 | 33 | 128.57 / 136.98 | 109.17 / 120.51 | 108.20 / 121.67 | -15.8% | [JSON](../data/results/qwen3_4b_s512_batch33.json) |
+| Qwen3-4B | 128 + 384 | 34 | 128.97 / 137.25 | 110.47 / 124.55 | 108.03 / 121.70 | -16.2% | [JSON](../data/results/qwen3_4b_s512_batch34.json) |
 
 단일 64 대비 top-1 토큰 일치 횟수 및 logits 허용 오차 검사 결과다. 순차 / 비동기 순서로 표시한다.
 
@@ -38,16 +38,16 @@ vLLM 0.13.0, optimum-rbln과 rebel-compiler 0.10.1을 사용했다.
 기준 커밋을 체크아웃한 저장소 루트에서 실행한다.
 
 ```bash
-# ARCHIVE는 이 문서가 있는 디렉터리의 절대 경로다.
-git apply "$ARCHIVE/v0.10.1-split-decode.patch"
+# ARCHIVE는 decode-bucket-split 실험 루트의 절대 경로다.
+git apply "$ARCHIVE/patches/v0.10.1-split-decode.patch"
 
 # SOURCE는 모델 가중치의 로컬 경로, ARTIFACTS는 비어 있는 출력 경로다.
 # SEQ_LEN은 Qwen3-1.7B에서 1024, Qwen3-4B에서 512다.
-PYTHONPATH=. python "$ARCHIVE/compile_qwen3_split.py" \
+PYTHONPATH=. python "$ARCHIVE/scripts/compile_qwen3_split.py" \
   --source "$SOURCE" --output "$ARTIFACTS" --max-seq-len "$SEQ_LEN" --buckets 1 2 32 64
 
 for batch in 33 34; do
-  PYTHONPATH=. python "$ARCHIVE/compare_qwen3_decode.py" \
+  PYTHONPATH=. python "$ARCHIVE/scripts/compare_qwen3_decode.py" \
     --artifacts "$ARTIFACTS" --tokenizer "$ARTIFACTS" --batch "$batch" \
     --context 128 --steps "$((SEQ_LEN - 128))" --warmup 4 --rounds 3
 done
