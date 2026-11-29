@@ -1,0 +1,130 @@
+diff --git a/vllm_rbln/model_executor/models/optimum/decoder_only.py b/vllm_rbln/model_executor/models/optimum/decoder_only.py
+index 66eb029..e4b8b26 100644
+--- a/vllm_rbln/model_executor/models/optimum/decoder_only.py
++++ b/vllm_rbln/model_executor/models/optimum/decoder_only.py
+@@ -15,7 +15,9 @@ import torch
+ from vllm.config import VllmConfig
+ from vllm.model_executor.models.interfaces import SupportsLoRA
+ 
++import vllm_rbln.rbln_envs as envs
+ from vllm_rbln.logger import init_logger
++from vllm_rbln.utils.optimum.bucket import plan_decode_buckets
+ 
+ from .base import ModelInputForRBLN, version_error
+ from .model_base import RBLNOptimumDecoderMixin, RBLNOptimumModelBase
+@@ -51,6 +53,37 @@ class RBLNOptimumForCausalLM(
+         request_nums = input_ids.shape[0]
+         is_prompt = model_input.is_prompt
+ 
++        if (
++            not is_prompt
++            and envs.VLLM_RBLN_SPLIT_DECODE_BATCH
++            and self.use_multiple_decoder
++            # These features carry extra per-row state not sliced below.
++            and not any(
++                getattr(self.model.rbln_config, feature, False)
++                for feature in ("use_lora", "use_local_attention", "use_position_ids")
++            )
++        ):
++            plan = plan_decode_buckets(request_nums, self.decoder_batch_sizes)
++            if len(plan) > 1:
++                outputs = []
++                offset = 0
++                for batch_size in plan:
++                    end = offset + batch_size
++                    # Keep global KV block IDs: only request rows are sliced.
++                    chunk = self.preprocess_for_decoder(
++                        False,
++                        block_tables[offset:end],
++                        input_ids[offset:end],
++                        cache_position[offset:end],
++                        dummy_block=dummy_block,
++                    )
++                    selected = chunk.pop("padded_batch_size")
++                    decoder = self.model.decoders[selected]
++                    # Runtime output buffers may be reused by subsequent calls.
++                    outputs.append(decoder(**chunk).logits[:batch_size].clone())
++                    offset = end
++                return torch.cat(outputs, dim=0)
++
+         kwargs = self.preprocess_for_decoder(
+             is_prompt, block_tables, input_ids, cache_position, dummy_block=dummy_block
+         )
+diff --git a/vllm_rbln/rbln_envs.py b/vllm_rbln/rbln_envs.py
+index 28be0fc..b704f16 100644
+--- a/vllm_rbln/rbln_envs.py
++++ b/vllm_rbln/rbln_envs.py
+@@ -24,6 +24,7 @@ if TYPE_CHECKING:
+     VLLM_RBLN_SAMPLER: bool = True
+     VLLM_RBLN_ENABLE_WARM_UP: bool = True
+     VLLM_RBLN_USE_VLLM_MODEL: bool = False
++    VLLM_RBLN_SPLIT_DECODE_BATCH: bool = False
+     VLLM_RBLN_SPECIALIZE_MOE_DECODE: bool = True
+     VLLM_RBLN_FLASH_CAUSAL_ATTN: bool = True
+     VLLM_RBLN_BATCH_ATTN_OPT: bool = False
+@@ -114,6 +115,10 @@ def get_decode_batch_bucket_manual_buckets() -> list[int]:
+ # extended environments
+ environment_variables = {
+     **vllm_envs,
++    # Experimental exact-cover decode splitting for Optimum text CausalLM.
++    "VLLM_RBLN_SPLIT_DECODE_BATCH": lambda: (
++        os.environ.get("VLLM_RBLN_SPLIT_DECODE_BATCH", "0").lower() in ("true", "1")
++    ),
+     # If true, will compile models using torch.compile.
+     # Otherwise, run the CPU eager mode, if possible.
+     "VLLM_RBLN_COMPILE_MODEL": (
+diff --git a/vllm_rbln/utils/optimum/bucket.py b/vllm_rbln/utils/optimum/bucket.py
+new file mode 100644
+--- /dev/null
++++ b/vllm_rbln/utils/optimum/bucket.py
+@@ -0,0 +1,50 @@
++# Copyright 2025 Rebellions Inc. All rights reserved.
++
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at:
++
++#     http://www.apache.org/licenses/LICENSE-2.0
++
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from functools import lru_cache
++
++from .common import select_bucket_size
++
++
++@lru_cache(maxsize=1024)
++def plan_decode_buckets(
++    batch_size: int, bucket_sizes: tuple[int, ...]
++) -> tuple[int, ...]:
++    """Minimize calls for an exact cover, or use the original padded bucket.
++
++    Buckets can be reused. Never create a graph shape absent from bucket_sizes.
++    Oversized batches are rejected, just as in the single-bucket path.
++    """
++    buckets = tuple(sorted(set(bucket_sizes)))
++    if not buckets or any(b <= 0 for b in buckets):
++        raise ValueError("Decode buckets must be positive and non-empty")
++    if batch_size <= 0 or batch_size > buckets[-1]:
++        raise ValueError("Batch size must be positive and within the largest bucket")
++    if batch_size in buckets:
++        return (batch_size,)
++    plans: list[tuple[int, ...] | None] = [()] + [None] * batch_size
++    for size in range(1, batch_size + 1):
++        for bucket in buckets:
++            if bucket > size:
++                break
++            previous = plans[size - bucket]
++            if previous is not None:
++                candidate = previous + (bucket,)
++                current = plans[size]
++                if current is None or len(candidate) < len(current):
++                    plans[size] = candidate
++    plan = plans[batch_size]
++    if plan is None:
++        return (select_bucket_size(batch_size, buckets),)
++    return tuple(sorted(plan, reverse=True))
